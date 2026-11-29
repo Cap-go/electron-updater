@@ -8,12 +8,20 @@ on:
   push:
     tags:
       - "*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish to npm (for example v0.0.9)'
+        required: true
+        type: string
 
 jobs:
   # Tests already passed before tag was created, so just build and deploy
   deploy:
     runs-on: ubuntu-latest
     name: "Build code and npm release"
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     permissions:
       contents: write
       id-token: write
@@ -25,6 +33,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
           filter: blob:none
       - uses: oven-sh/setup-bun@v2
@@ -35,13 +44,59 @@ jobs:
         id: build_code
         run: bun run build
       - name: Generate AI changelog
+        if: github.event_name == 'push'
         id: changelog
         continue-on-error: true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: bun run changelog:ai
+      - name: Setup Node.js for npm publish
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+          registry-url: https://registry.npmjs.org
+      - name: Check if version is already published on npm
+        id: npm_check
+        run: |
+          PKG=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "${PKG}@${VERSION}" version >/dev/null 2>&1; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping npm stage: ${PKG}@${VERSION} is already published."
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install npm CLI for staged publishing
+        if: steps.npm_check.outputs.already_published != 'true'
+        run: npm install -g npm@^11.15.0
+      - name: Stage publish to npm
+        if: ${{ steps.npm_check.outputs.already_published != 'true' && !contains(env.RELEASE_TAG, '-alpha.') }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm --version
+          npm stage publish --provenance --access public --ignore-scripts
+      - name: Stage publish to npm with next tag
+        if: ${{ steps.npm_check.outputs.already_published != 'true' && contains(env.RELEASE_TAG, '-alpha.') }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm --version
+          npm stage publish --tag next --provenance --access public --ignore-scripts
+      - name: Request stage approval
+        if: steps.npm_check.outputs.already_published != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.NPM_STAGE_DISPATCH_TOKEN }}
+        run: |
+          gh api --method POST repos/Cap-go/automations/dispatches \
+            -f event_type=npm-stage-approve \
+            -f "client_payload[repository]=${GITHUB_REPOSITORY}" \
+            -f "client_payload[run_id]=${GITHUB_RUN_ID}" \
+            -f "client_payload[package]=$(node -p "require('./package.json').name")"
       - name: Create GitHub release
+        if: github.event_name == 'push'
         id: create_release
         uses: softprops/action-gh-release@v2
         with:
